@@ -1,5 +1,5 @@
 -- ============================================================
--- PetPal · Supabase 数据库地基
+-- PetPal · Supabase 数据库地基（一键初始化，可重复执行）
 -- 使用方式：Supabase Dashboard -> SQL Editor，整段执行一次
 -- 前置：Authentication -> Providers 中启用 Email
 -- ============================================================
@@ -76,6 +76,13 @@ create table if not exists public.pets (
   created_at timestamptz not null default now()
 );
 
+-- 兼容旧库：给已存在的 pets 表补齐等级/每日额度字段（新表已含则自动跳过）
+alter table public.pets
+  add column if not exists exp integer not null default 0,
+  add column if not exists care_date date,
+  add column if not exists care_pet integer not null default 0,
+  add column if not exists care_feed integer not null default 0;
+
 create index if not exists pets_owner_created_idx
   on public.pets (owner_id, created_at desc);
 
@@ -100,10 +107,7 @@ create policy "pets: owner delete" on public.pets
 grant select, insert, update, delete on public.pets to authenticated;
 
 -- ------------------------------------------------------------
--- 3. 陪伴互动记录表（为「陪伴记录 / 互动日历」等功能预留数据层）
--- 仅追加写入，不提供更新；删除宠物时级联清空。
--- type  : 前端自定义动作，如 'pet' 摸摸头 / 'feed' 投喂 / 'play' 玩耍
--- delta : 本次心情值增量
+-- 3. 陪伴互动记录表
 -- ------------------------------------------------------------
 create table if not exists public.interactions (
   id uuid primary key default gen_random_uuid(),
@@ -170,18 +174,9 @@ create policy "pet photos: owner delete" on storage.objects
     and (storage.foldername(name))[1] = auth.uid()::text
   );
 
--- ============================================================
--- 完成。前端 .env 中填入（Publishable key 或 legacy anon key 均可）：
---   VITE_SUPABASE_URL=https://xxxx.supabase.co
---   VITE_SUPABASE_ANON_KEY=sb_publishable_...  （或 eyJhbGciOi... 的 anon key）
--- 重新启动 npm run dev 即可。
--- ============================================================
-
--- ============================================================
--- 以下为「一步到位」补充：兼容早期版本的 pets 表（把 happiness 换算成 exp）
--- 全新项目执行本文件不会进到这里；老项目会自动迁移并删除旧字段。
--- 整个文件可重复执行。
--- ============================================================
+-- ------------------------------------------------------------
+-- 5. 老版本数据迁移：happiness（0-100）-> exp，并移除旧列
+-- ------------------------------------------------------------
 do $$
 begin
   if exists (
