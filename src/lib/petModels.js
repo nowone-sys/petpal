@@ -633,7 +633,7 @@ function drawCover(ctx, img, size) {
 /** 从照片中提取主色板与 8x8 明暗图案（优先主体、抑制背景） */
 export async function analyzePhoto(file) {
   const img = await loadImage(file)
-  const size = 96
+  const size = 120
   const canvas = document.createElement('canvas')
   canvas.width = size
   canvas.height = size
@@ -647,16 +647,35 @@ export async function analyzePhoto(file) {
     const t = clamp((v - a) / (b - a), 0, 1)
     return t * t * (3 - 2 * t)
   }
+  const hueSat = (r, g, b) => {
+    const mx = Math.max(r, g, b)
+    const mn = Math.min(r, g, b)
+    const d = mx - mn
+    if (d < 1) return { h: 0, s: 0 }
+    let h
+    if (mx === r) h = ((g - b) / d) % 6
+    else if (mx === g) h = (b - r) / d + 2
+    else h = (r - g) / d + 4
+    h *= 60
+    if (h < 0) h += 360
+    return { h, s: mx ? d / mx : 0 }
+  }
+  const hueDiff = (a, b) => {
+    const d = Math.abs(a - b) % 360
+    return Math.min(d, 360 - d)
+  }
+  // 猫、狗、兔里没有绿色的毛；草地、树叶这类植物绿一律不算主体色
+  const isFoliageGreen = (h, s) => s > 0.14 && h >= 58 && h <= 175
 
   // 1) 取画面四周一圈作为“背景样本”，聚类成若干背景主色
-  const border = Math.max(4, Math.round(size * 0.08))
+  const border = Math.max(5, Math.round(size * 0.08))
   const bgMap = new Map()
   for (let y = 0; y < size; y += 1) {
     for (let x = 0; x < size; x += 1) {
-      const isEdge = y < border || x < border || x >= size - border
+      const isEdge = y < border || x < border || x >= size - border || y >= size - border
       if (!isEdge) continue
-      // 宠物常常贴着画面底边，底部两侧不采样，免得把毛色当背景
-      if (y >= size * 0.8 && (x < border || x >= size - border)) continue
+      // 底部中间常常是宠物的脚或身体，不采样；底部两侧的草地仍要采
+      if (y >= size * 0.78 && x > size * 0.25 && x < size * 0.75) continue
       const i = (y * size + x) * 4
       if (data[i + 3] < 180) continue
       const r = data[i]
@@ -675,31 +694,12 @@ export async function analyzePhoto(file) {
     .sort((a, b) => b.n - a.n)
     .slice(0, 12)
     .map((c) => ({ r: c.r / c.n, g: c.g / c.n, b: c.b / c.n }))
-
-  // 1.5) 背景常见色以外，再记录“饱和背景色相”：虚化背景里亮一档的同色系也会被剔除
-  const hueSat = (r, g, b) => {
-    const mx = Math.max(r, g, b)
-    const mn = Math.min(r, g, b)
-    const d = mx - mn
-    if (d < 1) return { h: 0, s: 0 }
-    let h
-    if (mx === r) h = ((g - b) / d) % 6
-    else if (mx === g) h = (b - r) / d + 2
-    else h = (r - g) / d + 4
-    h *= 60
-    if (h < 0) h += 360
-    return { h, s: mx ? d / mx : 0 }
-  }
-  const hueDiff = (a, b) => {
-    const d = Math.abs(a - b) % 360
-    return Math.min(d, 360 - d)
-  }
   const bgHues = bgColors
     .map((c) => hueSat(c.r, c.g, c.b))
     .filter((c) => c.s > 0.2)
     .map((c) => c.h)
 
-  // 2) 逐像素计算“主体权重”：接近背景色/同色相高饱和的像素判为背景，靠近中心的权重更高
+  // 2) 逐像素计算“主体权重”：植物绿/接近背景色/同色相高饱和像素直接判为背景，越靠中心权重越高
   const center = (size - 1) / 2
   const weights = new Float32Array(size * size)
   let totalWeight = 0
@@ -713,20 +713,19 @@ export async function analyzePhoto(file) {
       const b = data[i + 2]
       const lum = luminance(r, g, b)
       if (lum < 0.04 || lum > 0.985) continue
+      const { h, s: sat } = hueSat(r, g, b)
+      if (isFoliageGreen(h, sat)) continue
       let dbg = 999
       for (const c of bgColors) {
         const d = distTo(r, g, b, c)
         if (d < dbg) dbg = d
       }
-      // 背景是绿色虚化草地时，亮部绿色离深色边框样本较远，但色相相同且饱和度高，同样判为背景
-      const { h, s: sat } = hueSat(r, g, b)
-      const sameAsBgHue =
-        sat > 0.22 && bgHues.some((bh) => hueDiff(h, bh) < 32) && lum > 0.15 && lum < 0.85
+      const sameAsBgHue = sat > 0.22 && bgHues.some((bh) => hueDiff(h, bh) < 32) && lum > 0.15 && lum < 0.85
       if (dbg < 32 || sameAsBgHue) continue
-      // 椭圆中心权重：中心 1，边角降到约 0.25，避免背景边角抢权重
-      const nx = (x - center) / (size * 0.52)
-      const ny = (y - center) / (size * 0.6)
-      const centerW = clamp(1.12 - 0.5 * Math.sqrt(nx * nx + ny * ny), 0.25, 1)
+      // 椭圆中心权重：只取画面中心区域的宠物，边角背景基本不参与
+      const nd = Math.sqrt((x - center) ** 2 + (y - center) ** 2) / (size * 0.5)
+      const centerW = clamp(1.2 - 1.35 * nd, 0, 1)
+      if (centerW < 0.03) continue
       const w = centerW * ramp(dbg, 26, 60)
       weights[idx] = w
       totalWeight += w
@@ -740,23 +739,27 @@ export async function analyzePhoto(file) {
       for (let x = 0; x < size; x += 1) {
         const i = (y * size + x) * 4
         if (data[i + 3] < 180) continue
-        const lum = luminance(data[i], data[i + 1], data[i + 2])
+        const r = data[i]
+        const g = data[i + 1]
+        const b = data[i + 2]
+        const lum = luminance(r, g, b)
         if (lum < 0.04 || lum > 0.985) continue
-        const nx = (x - center) / (size * 0.52)
-        const ny = (y - center) / (size * 0.6)
-        const w = clamp(1.12 - 0.5 * Math.sqrt(nx * nx + ny * ny), 0.2, 1)
+        const { h, s: sat } = hueSat(r, g, b)
+        if (isFoliageGreen(h, sat)) continue
+        const nd = Math.sqrt((x - center) ** 2 + (y - center) ** 2) / (size * 0.5)
+        const w = clamp(1.2 - 1.35 * nd, 0.05, 1)
         weights[y * size + x] = w
         totalWeight += w
       }
     }
   }
 
-  // 3) 主色板：按主体权重累计，过滤背景色（绿色背景不会再混进来）
+  // 3) 色桶：按主体权重累计
   const buckets = new Map()
   for (let y = 0; y < size; y += 1) {
     for (let x = 0; x < size; x += 1) {
       const w = weights[y * size + x]
-      if (w <= 0.02) continue
+      if (w <= 0.03) continue
       const i = (y * size + x) * 4
       const r = data[i]
       const g = data[i + 1]
@@ -770,53 +773,102 @@ export async function analyzePhoto(file) {
       buckets.set(key, item)
     }
   }
-
-  const candidates = [...buckets.values()]
-    .filter((c) => c.w > 0.5)
-    .sort((a, b) => b.w - a.w)
-    .map((c) => rgbToHex(c.r / c.w, c.g / c.w, c.b / c.w))
-
-  const pickedColors = []
-  for (const color of candidates) {
-    const rgb = hexToRgb(color)
-    const { h, s: sat } = hueSat(rgb.r, rgb.g, rgb.b)
-    const lum = luminance(rgb.r, rgb.g, rgb.b)
-    // 背景色相（哪怕是暗部低饱和的墨绿色）也过滤掉，避免 5 号色混进草地阴影
-    if (sat > 0.07 && bgHues.some((bh) => hueDiff(h, bh) < 34) && lum < 0.82) continue
-    if (pickedColors.every((picked) => colorDistance(picked, color) > 46)) pickedColors.push(color)
-    if (pickedColors.length === 5) break
+  const items = [...buckets.values()]
+    .filter((c) => c.w > 0.3)
+    .map((c) => ({ r: c.r / c.w, g: c.g / c.w, b: c.b / c.w, w: c.w }))
+  if (!items.length) {
+    return {
+      palette: ['#c9b6ff', darken('#c9b6ff', 0.22), lighten('#c9b6ff', 0.36), '#ff9db5'],
+      pattern: new Array(64).fill(0.5),
+    }
   }
-  if (!pickedColors.length) pickedColors.push('#c9b6ff')
-  if (pickedColors.length < 2) pickedColors.push(darken(pickedColors[0], 0.24))
-  if (pickedColors.length < 3) pickedColors.push(lighten(pickedColors[0], 0.42))
 
-  // 3.1) 重新排布语义：主色（毛色）、斑纹色（与毛色相近但更深的同色系）、腹部亮色、鼻子粉色
-  // 这样蓝眼睛的灰蓝色不会跑来当斑纹色把整只猫染灰
-  const rgbOfHex = (hex) => {
-    const { r, g, b } = hexToRgb(hex)
-    return { r, g, b, h: hueSat(r, g, b).h, lum: luminance(r, g, b) }
+  // 3.1) 把相近的色桶并成一个色簇（半径 32），取权重最大的色簇作为毛色，避免被眼睛/嘴巴的深色抢走
+  for (const it of items) {
+    let cw = 0
+    let sr = 0
+    let sg = 0
+    let sb = 0
+    for (const o of items) {
+      const d = Math.sqrt((it.r - o.r) ** 2 + (it.g - o.g) ** 2 + (it.b - o.b) ** 2)
+      if (d < 32) {
+        cw += o.w
+        sr += o.r * o.w
+        sg += o.g * o.w
+        sb += o.b * o.w
+      }
+    }
+    it.cw = cw
+    it.cr = sr / cw
+    it.cg = sg / cw
+    it.cb = sb / cw
+    it.lum = luminance(it.cr, it.cg, it.cb)
+    const hs = hueSat(it.cr, it.cg, it.cb)
+    it.h = hs.h
+    it.s = hs.s
   }
-  const body = pickedColors[0]
-  const bodyInfo = rgbOfHex(body)
-  const rest = pickedColors.slice(1)
-  let accent = rest[0] || darken(body, 0.24)
-  if (rest.length) {
-    // 色相越接近主体、亮度比主体略暗，越适合当斑纹色
-    accent = rest.reduce((best, color) => {
-      const info = rgbOfHex(color)
-      const bestInfo = rgbOfHex(best)
-      const score = (c) =>
-        hueDiff(c.h, bodyInfo.h) + Math.abs(c.lum - bodyInfo.lum) * 26 + (c.lum > bodyInfo.lum + 0.08 ? 35 : 0)
-      return score(info) < score(bestInfo) ? color : best
-    })
+  let best = null
+  for (const it of items) {
+    // 很暗的色簇（眼睛、鼻孔、嘴巴内部）降权，黑猫黑狗仍可靠“整体都暗”胜出
+    const score = it.cw * (it.lum < 0.12 ? 0.3 : 1)
+    if (!best || score > best.score) best = { score, it }
   }
-  const others = rest.filter((c) => c !== accent)
-  const belly = others.length
-    ? others.reduce((best, color) => (rgbOfHex(color).lum > rgbOfHex(best).lum ? color : best))
-    : lighten(body, 0.4)
-  const extra = others.find((c) => c !== belly)
-  const palette = [body, accent, belly, '#ff9db5']
-  if (extra) palette.push(extra)
+  let body = { r: best.it.cr, g: best.it.cg, b: best.it.cb }
+  let bodyLum = luminance(body.r, body.g, body.b)
+  let bodyHS = hueSat(body.r, body.g, body.b)
+
+  // 整体很亮的浅色宠物（白猫、白狗）：把毛色提亮，别被阴影拖成灰猫
+  const lumList = []
+  for (let idx = 0; idx < weights.length; idx += 1) {
+    const w = weights[idx]
+    if (w <= 0.03) continue
+    const i = idx * 4
+    lumList.push({ lum: luminance(data[i], data[i + 1], data[i + 2]), w })
+  }
+  lumList.sort((a, b) => a.lum - b.lum)
+  let accW = 0
+  let p90 = 0.5
+  for (const item of lumList) {
+    accW += item.w
+    if (accW >= totalWeight * 0.9) {
+      p90 = item.lum
+      break
+    }
+  }
+  if (bodyHS.s < 0.2 && p90 > 0.78 && bodyLum < 0.72) {
+    const brighten = clamp((0.8 - bodyLum) * 1.6, 0, 0.6)
+    body = {
+      r: body.r + (255 - body.r) * brighten,
+      g: body.g + (255 - body.g) * brighten,
+      b: body.b + (255 - body.b) * brighten,
+    }
+    bodyLum = luminance(body.r, body.g, body.b)
+    bodyHS = hueSat(body.r, body.g, body.b)
+  }
+  const bodyHex = rgbToHex(body.r, body.g, body.b)
+
+  // 3.2) 斑纹色：与毛色同色系、比毛色略深的色；白/灰等低饱和毛色取中性阴影色，偏蓝的反光不要
+  const picked = []
+  for (const it of [...items].sort((a, b) => b.w - a.w)) {
+    if (picked.every((p) => Math.sqrt((p.r - it.r) ** 2 + (p.g - it.g) ** 2 + (p.b - it.b) ** 2) > 20)) picked.push(it)
+    if (picked.length >= 14) break
+  }
+  const targetLum = bodyLum - 0.15
+  let pool
+  if (bodyHS.s > 0.12) {
+    pool = picked.filter((c) => hueDiff(c.h, bodyHS.h) < 24 && c.lum >= bodyLum - 0.32 && c.lum <= bodyLum - 0.05)
+  } else {
+    pool = picked.filter(
+      (c) => c.s <= 0.24 && !(c.h >= 190 && c.h <= 270) && c.lum >= bodyLum - 0.3 && c.lum <= bodyLum - 0.06
+    )
+  }
+  let accentHex = darken(bodyHex, 0.22)
+  if (pool.length) {
+    pool.sort((a, b) => Math.abs(a.lum - targetLum) - Math.abs(b.lum - targetLum))
+    accentHex = rgbToHex(pool[0].r, pool[0].g, pool[0].b)
+  }
+  // 色板固定 4 格：毛色 / 同色系斑纹 / 腹部亮色 / 鼻子粉色
+  const palette = [bodyHex, accentHex, lighten(bodyHex, 0.36), '#ff9db5']
 
   // 4) 8x8 明暗图案：同样只统计主体像素，纯背景格子由邻近格补齐
   const gridSize = 8
@@ -831,7 +883,7 @@ export async function analyzePhoto(file) {
           const px = Math.floor(gx * cell + x)
           const py = Math.floor(gy * cell + y)
           const w = weights[py * size + px]
-          if (w <= 0.02) continue
+          if (w <= 0.03) continue
           const i = (py * size + px) * 4
           sumW += w
           sumLum += w * luminance(data[i], data[i + 1], data[i + 2])
@@ -867,7 +919,7 @@ export async function analyzePhoto(file) {
   const lo = validLums.length ? Math.min(...validLums) : 0.5
   const hi = validLums.length ? Math.max(...validLums) : 0.5
   const contrast = hi - lo
-  // 毛色本身对比低（白猫/奶油猫）时柔化斑纹，别把细小阴影放大成满身深色条纹
+  // 毛色本身对比低（白猫/奶油猫）时柔化斑纹，别把细小阴影放大成满身深色格子
   const strength = contrast < 0.3 ? clamp(contrast / 0.3, 0.35, 1) : 1
   const pattern = lums.map((v) => {
     if (contrast < 0.05) return 0.5
