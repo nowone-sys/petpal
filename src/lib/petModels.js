@@ -776,15 +776,47 @@ export async function analyzePhoto(file) {
     .sort((a, b) => b.w - a.w)
     .map((c) => rgbToHex(c.r / c.w, c.g / c.w, c.b / c.w))
 
-  const palette = []
+  const pickedColors = []
   for (const color of candidates) {
-    if (palette.every((picked) => colorDistance(picked, color) > 46)) palette.push(color)
-    if (palette.length === 5) break
+    const rgb = hexToRgb(color)
+    const { h, s: sat } = hueSat(rgb.r, rgb.g, rgb.b)
+    const lum = luminance(rgb.r, rgb.g, rgb.b)
+    // 背景色相（哪怕是暗部低饱和的墨绿色）也过滤掉，避免 5 号色混进草地阴影
+    if (sat > 0.07 && bgHues.some((bh) => hueDiff(h, bh) < 34) && lum < 0.82) continue
+    if (pickedColors.every((picked) => colorDistance(picked, color) > 46)) pickedColors.push(color)
+    if (pickedColors.length === 5) break
   }
-  if (!palette.length) palette.push('#c9b6ff')
-  if (palette.length < 2) palette.push(darken(palette[0], 0.24))
-  if (palette.length < 3) palette.push(lighten(palette[0], 0.42))
-  if (palette.length < 4) palette.push('#ff9db5')
+  if (!pickedColors.length) pickedColors.push('#c9b6ff')
+  if (pickedColors.length < 2) pickedColors.push(darken(pickedColors[0], 0.24))
+  if (pickedColors.length < 3) pickedColors.push(lighten(pickedColors[0], 0.42))
+
+  // 3.1) 重新排布语义：主色（毛色）、斑纹色（与毛色相近但更深的同色系）、腹部亮色、鼻子粉色
+  // 这样蓝眼睛的灰蓝色不会跑来当斑纹色把整只猫染灰
+  const rgbOfHex = (hex) => {
+    const { r, g, b } = hexToRgb(hex)
+    return { r, g, b, h: hueSat(r, g, b).h, lum: luminance(r, g, b) }
+  }
+  const body = pickedColors[0]
+  const bodyInfo = rgbOfHex(body)
+  const rest = pickedColors.slice(1)
+  let accent = rest[0] || darken(body, 0.24)
+  if (rest.length) {
+    // 色相越接近主体、亮度比主体略暗，越适合当斑纹色
+    accent = rest.reduce((best, color) => {
+      const info = rgbOfHex(color)
+      const bestInfo = rgbOfHex(best)
+      const score = (c) =>
+        hueDiff(c.h, bodyInfo.h) + Math.abs(c.lum - bodyInfo.lum) * 26 + (c.lum > bodyInfo.lum + 0.08 ? 35 : 0)
+      return score(info) < score(bestInfo) ? color : best
+    })
+  }
+  const others = rest.filter((c) => c !== accent)
+  const belly = others.length
+    ? others.reduce((best, color) => (rgbOfHex(color).lum > rgbOfHex(best).lum ? color : best))
+    : lighten(body, 0.4)
+  const extra = others.find((c) => c !== belly)
+  const palette = [body, accent, belly, '#ff9db5']
+  if (extra) palette.push(extra)
 
   // 4) 8x8 明暗图案：同样只统计主体像素，纯背景格子由邻近格补齐
   const gridSize = 8
@@ -834,7 +866,14 @@ export async function analyzePhoto(file) {
   const lums = raw.map((v) => (v ? v.lum : 0.5))
   const lo = validLums.length ? Math.min(...validLums) : 0.5
   const hi = validLums.length ? Math.max(...validLums) : 0.5
-  const pattern = lums.map((v) => (hi - lo < 0.05 ? 0.5 : clamp((v - lo) / (hi - lo), 0, 1)))
+  const contrast = hi - lo
+  // 毛色本身对比低（白猫/奶油猫）时柔化斑纹，别把细小阴影放大成满身深色条纹
+  const strength = contrast < 0.3 ? clamp(contrast / 0.3, 0.35, 1) : 1
+  const pattern = lums.map((v) => {
+    if (contrast < 0.05) return 0.5
+    const norm = clamp((v - lo) / contrast, 0, 1)
+    return clamp(0.5 + (norm - 0.5) * strength, 0, 1)
+  })
 
   return { palette, pattern }
 }
