@@ -761,6 +761,21 @@ button {
     radial-gradient(circle at 50% 100%, var(--tint-b), transparent 70%);
 }
 
+.pet-card-particle {
+  position: absolute;
+  inset: 4px;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.pet-card-particle .viewer3d {
+  border-radius: 18px;
+}
+
+.pet-card-particle .viewer-canvas {
+  cursor: pointer;
+}
+
 .pet-card-visual::after {
   content: '';
   position: absolute;

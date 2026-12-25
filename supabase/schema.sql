@@ -78,6 +78,13 @@ create table if not exists public.pets (
 
 create index if not exists pets_owner_created_idx
   on public.pets (owner_id, created_at desc);
+-- 兼容旧库：给已存在的 pets 表补齐等级/每日额度字段（新表已含则自动跳过）
+alter table public.pets
+  add column if not exists exp integer not null default 0,
+  add column if not exists care_date date,
+  add column if not exists care_pet integer not null default 0,
+  add column if not exists care_feed integer not null default 0;
+
 
 alter table public.pets enable row level security;
 

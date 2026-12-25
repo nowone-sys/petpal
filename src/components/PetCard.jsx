@@ -1,9 +1,15 @@
+import { Suspense, lazy, useState } from 'react'
 import { PetPortrait } from './PetViewer2D'
 import { SPECIES_LABEL, levelInfo, petExp } from '../lib/petModels'
+
+// 卡片直接展示粒子宠物：延迟加载 Three.js，加载期间先用像素画像占位
+const PetViewer3D = lazy(() => import('./PetViewer3D'))
 
 export default function PetCard({ pet, onClick, isDesktop = false, onSetDesktop }) {
   const palette = pet.palette?.length ? pet.palette : ['#c9b6ff', '#8f7bff', '#efe9ff']
   const level = levelInfo(petExp(pet))
+  // 浏览器不支持 WebGL 时退回像素画像，避免卡片空白
+  const [fallback2d, setFallback2d] = useState(false)
 
   return (
     <div
@@ -37,7 +43,22 @@ export default function PetCard({ pet, onClick, isDesktop = false, onSetDesktop 
         </button>
       )}
       <div className="pet-card-visual">
-        <PetPortrait pet={pet} size={200} />
+        {fallback2d ? (
+          <PetPortrait pet={pet} size={200} />
+        ) : (
+          <div className="pet-card-particle" aria-hidden="true">
+            <Suspense fallback={<PetPortrait pet={pet} size={200} />}>
+              <PetViewer3D
+                pet={pet}
+                level={level.level}
+                interactive={false}
+                showHint={false}
+                autoRotate={false}
+                onUnsupported={() => setFallback2d(true)}
+              />
+            </Suspense>
+          </div>
+        )}
       </div>
       <div className="pet-card-body">
         <div className="pet-card-title">
