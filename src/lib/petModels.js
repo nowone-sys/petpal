@@ -630,7 +630,7 @@ function drawCover(ctx, img, size) {
   ctx.drawImage(img, (size - w) / 2, (size - h) / 2, w, h)
 }
 
-/** 从照片中提取主色板与 8x8 明暗图案 */
+/** 从照片中提取主色板与 8x8 明暗图案（优先主体、抑制背景） */
 export async function analyzePhoto(file) {
   const img = await loadImage(file)
   const size = 96
@@ -641,31 +641,140 @@ export async function analyzePhoto(file) {
   drawCover(ctx, img, size)
   const { data } = ctx.getImageData(0, 0, size, size)
 
+  const qKey = (r, g, b) => ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)
+  const distTo = (r, g, b, c) => Math.sqrt((r - c.r) ** 2 + (g - c.g) ** 2 + (b - c.b) ** 2)
+  const ramp = (v, a, b) => {
+    const t = clamp((v - a) / (b - a), 0, 1)
+    return t * t * (3 - 2 * t)
+  }
+
+  // 1) 取画面四周一圈作为“背景样本”，聚类成若干背景主色
+  const border = Math.max(4, Math.round(size * 0.08))
+  const bgMap = new Map()
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const isEdge = y < border || x < border || x >= size - border
+      if (!isEdge) continue
+      // 宠物常常贴着画面底边，底部两侧不采样，免得把毛色当背景
+      if (y >= size * 0.8 && (x < border || x >= size - border)) continue
+      const i = (y * size + x) * 4
+      if (data[i + 3] < 180) continue
+      const r = data[i]
+      const g = data[i + 1]
+      const b = data[i + 2]
+      const key = qKey(r, g, b)
+      const item = bgMap.get(key) || { r: 0, g: 0, b: 0, n: 0 }
+      item.r += r
+      item.g += g
+      item.b += b
+      item.n += 1
+      bgMap.set(key, item)
+    }
+  }
+  const bgColors = [...bgMap.values()]
+    .sort((a, b) => b.n - a.n)
+    .slice(0, 12)
+    .map((c) => ({ r: c.r / c.n, g: c.g / c.n, b: c.b / c.n }))
+
+  // 1.5) 背景常见色以外，再记录“饱和背景色相”：虚化背景里亮一档的同色系也会被剔除
+  const hueSat = (r, g, b) => {
+    const mx = Math.max(r, g, b)
+    const mn = Math.min(r, g, b)
+    const d = mx - mn
+    if (d < 1) return { h: 0, s: 0 }
+    let h
+    if (mx === r) h = ((g - b) / d) % 6
+    else if (mx === g) h = (b - r) / d + 2
+    else h = (r - g) / d + 4
+    h *= 60
+    if (h < 0) h += 360
+    return { h, s: mx ? d / mx : 0 }
+  }
+  const hueDiff = (a, b) => {
+    const d = Math.abs(a - b) % 360
+    return Math.min(d, 360 - d)
+  }
+  const bgHues = bgColors
+    .map((c) => hueSat(c.r, c.g, c.b))
+    .filter((c) => c.s > 0.2)
+    .map((c) => c.h)
+
+  // 2) 逐像素计算“主体权重”：接近背景色/同色相高饱和的像素判为背景，靠近中心的权重更高
+  const center = (size - 1) / 2
+  const weights = new Float32Array(size * size)
+  let totalWeight = 0
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const idx = y * size + x
+      const i = idx * 4
+      if (data[i + 3] < 180) continue
+      const r = data[i]
+      const g = data[i + 1]
+      const b = data[i + 2]
+      const lum = luminance(r, g, b)
+      if (lum < 0.04 || lum > 0.985) continue
+      let dbg = 999
+      for (const c of bgColors) {
+        const d = distTo(r, g, b, c)
+        if (d < dbg) dbg = d
+      }
+      // 背景是绿色虚化草地时，亮部绿色离深色边框样本较远，但色相相同且饱和度高，同样判为背景
+      const { h, s: sat } = hueSat(r, g, b)
+      const sameAsBgHue =
+        sat > 0.22 && bgHues.some((bh) => hueDiff(h, bh) < 32) && lum > 0.15 && lum < 0.85
+      if (dbg < 32 || sameAsBgHue) continue
+      // 椭圆中心权重：中心 1，边角降到约 0.25，避免背景边角抢权重
+      const nx = (x - center) / (size * 0.52)
+      const ny = (y - center) / (size * 0.6)
+      const centerW = clamp(1.12 - 0.5 * Math.sqrt(nx * nx + ny * ny), 0.25, 1)
+      const w = centerW * ramp(dbg, 26, 60)
+      weights[idx] = w
+      totalWeight += w
+    }
+  }
+
+  // 如果几乎整张图都和边框同色（例如白猫白底），改用纯中心权重兜底
+  if (totalWeight < size * size * 0.06) {
+    totalWeight = 0
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const i = (y * size + x) * 4
+        if (data[i + 3] < 180) continue
+        const lum = luminance(data[i], data[i + 1], data[i + 2])
+        if (lum < 0.04 || lum > 0.985) continue
+        const nx = (x - center) / (size * 0.52)
+        const ny = (y - center) / (size * 0.6)
+        const w = clamp(1.12 - 0.5 * Math.sqrt(nx * nx + ny * ny), 0.2, 1)
+        weights[y * size + x] = w
+        totalWeight += w
+      }
+    }
+  }
+
+  // 3) 主色板：按主体权重累计，过滤背景色（绿色背景不会再混进来）
   const buckets = new Map()
-  for (let i = 0; i < data.length; i += 4) {
-    const r = data[i]
-    const g = data[i + 1]
-    const b = data[i + 2]
-    const a = data[i + 3]
-    if (a < 180) continue
-    const lum = luminance(r, g, b)
-    if (lum < 0.06 || lum > 0.96) continue
-    const max = Math.max(r, g, b)
-    const min = Math.min(r, g, b)
-    if (max - min < 10 && lum > 0.86) continue // 跳过接近纯白的背景
-    const key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)
-    const item = buckets.get(key) || { r: 0, g: 0, b: 0, n: 0 }
-    item.r += r
-    item.g += g
-    item.b += b
-    item.n += 1
-    buckets.set(key, item)
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const w = weights[y * size + x]
+      if (w <= 0.02) continue
+      const i = (y * size + x) * 4
+      const r = data[i]
+      const g = data[i + 1]
+      const b = data[i + 2]
+      const key = qKey(r, g, b)
+      const item = buckets.get(key) || { r: 0, g: 0, b: 0, w: 0 }
+      item.r += r * w
+      item.g += g * w
+      item.b += b * w
+      item.w += w
+      buckets.set(key, item)
+    }
   }
 
   const candidates = [...buckets.values()]
-    .filter((c) => c.n > 4)
-    .sort((a, b) => b.n - a.n)
-    .map((c) => rgbToHex(c.r / c.n, c.g / c.n, c.b / c.n))
+    .filter((c) => c.w > 0.5)
+    .sort((a, b) => b.w - a.w)
+    .map((c) => rgbToHex(c.r / c.w, c.g / c.w, c.b / c.w))
 
   const palette = []
   for (const color of candidates) {
@@ -677,29 +786,55 @@ export async function analyzePhoto(file) {
   if (palette.length < 3) palette.push(lighten(palette[0], 0.42))
   if (palette.length < 4) palette.push('#ff9db5')
 
-  // 8x8 明暗图案（相对拉伸，保证有对比）
+  // 4) 8x8 明暗图案：同样只统计主体像素，纯背景格子由邻近格补齐
   const gridSize = 8
   const cell = size / gridSize
-  const lums = []
+  const raw = []
   for (let gy = 0; gy < gridSize; gy += 1) {
     for (let gx = 0; gx < gridSize; gx += 1) {
-      let sum = 0
-      let count = 0
-      for (let y = 0; y < cell; y += 2) {
-        for (let x = 0; x < cell; x += 2) {
+      let sumW = 0
+      let sumLum = 0
+      for (let y = 0; y < cell; y += 1) {
+        for (let x = 0; x < cell; x += 1) {
           const px = Math.floor(gx * cell + x)
           const py = Math.floor(gy * cell + y)
+          const w = weights[py * size + px]
+          if (w <= 0.02) continue
           const i = (py * size + px) * 4
-          sum += luminance(data[i], data[i + 1], data[i + 2])
-          count += 1
+          sumW += w
+          sumLum += w * luminance(data[i], data[i + 1], data[i + 2])
         }
       }
-      lums.push(sum / count)
+      raw.push(sumW > 1.2 ? { lum: sumLum / sumW, w: sumW } : null)
     }
   }
-  const lo = Math.min(...lums)
-  const hi = Math.max(...lums)
-  const pattern = lums.map((v) => (hi - lo < 0.05 ? 0.5 : (v - lo) / (hi - lo)))
+  // 用邻居补齐没有主体的格子（最多迭代两轮）
+  for (let pass = 0; pass < 2; pass += 1) {
+    const snapshot = raw.map((v) => (v ? { ...v } : null))
+    for (let i = 0; i < raw.length; i += 1) {
+      if (snapshot[i]) continue
+      const gx = i % gridSize
+      const gy = Math.floor(i / gridSize)
+      let sum = 0
+      let n = 0
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const nx = gx + dx
+        const ny = gy + dy
+        if (nx < 0 || ny < 0 || nx >= gridSize || ny >= gridSize) continue
+        const nb = snapshot[ny * gridSize + nx]
+        if (nb) {
+          sum += nb.lum
+          n += 1
+        }
+      }
+      if (n) raw[i] = { lum: sum / n, w: 0.01 }
+    }
+  }
+  const validLums = raw.filter(Boolean).map((v) => v.lum)
+  const lums = raw.map((v) => (v ? v.lum : 0.5))
+  const lo = validLums.length ? Math.min(...validLums) : 0.5
+  const hi = validLums.length ? Math.max(...validLums) : 0.5
+  const pattern = lums.map((v) => (hi - lo < 0.05 ? 0.5 : clamp((v - lo) / (hi - lo), 0, 1)))
 
   return { palette, pattern }
 }
