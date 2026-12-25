@@ -667,39 +667,9 @@ export async function analyzePhoto(file) {
   // 猫、狗、兔里没有绿色的毛；草地、树叶这类植物绿一律不算主体色
   const isFoliageGreen = (h, s) => s > 0.14 && h >= 58 && h <= 175
 
-  // 1) 取画面四周一圈作为“背景样本”，聚类成若干背景主色
-  const border = Math.max(5, Math.round(size * 0.08))
-  const bgMap = new Map()
-  for (let y = 0; y < size; y += 1) {
-    for (let x = 0; x < size; x += 1) {
-      const isEdge = y < border || x < border || x >= size - border || y >= size - border
-      if (!isEdge) continue
-      // 底部中间常常是宠物的脚或身体，不采样；底部两侧的草地仍要采
-      if (y >= size * 0.78 && x > size * 0.25 && x < size * 0.75) continue
-      const i = (y * size + x) * 4
-      if (data[i + 3] < 180) continue
-      const r = data[i]
-      const g = data[i + 1]
-      const b = data[i + 2]
-      const key = qKey(r, g, b)
-      const item = bgMap.get(key) || { r: 0, g: 0, b: 0, n: 0 }
-      item.r += r
-      item.g += g
-      item.b += b
-      item.n += 1
-      bgMap.set(key, item)
-    }
-  }
-  const bgColors = [...bgMap.values()]
-    .sort((a, b) => b.n - a.n)
-    .slice(0, 12)
-    .map((c) => ({ r: c.r / c.n, g: c.g / c.n, b: c.b / c.n }))
-  const bgHues = bgColors
-    .map((c) => hueSat(c.r, c.g, c.b))
-    .filter((c) => c.s > 0.2)
-    .map((c) => c.h)
-
-  // 2) 逐像素计算“主体权重”：植物绿/接近背景色/同色相高饱和像素直接判为背景，越靠中心权重越高
+  // 1) 逐像素计算“主体权重”：只看画面中心附近的宠物，植物绿直接排除。
+  //    不按边框颜色做整图抠图：宠物常贴着画面边缘，背景又常有阴影渐变，
+  //    边框取色很容易把毛色当背景剔掉，或者把灰地板当成主体。
   const center = (size - 1) / 2
   const weights = new Float32Array(size * size)
   let totalWeight = 0
@@ -715,42 +685,12 @@ export async function analyzePhoto(file) {
       if (lum < 0.04 || lum > 0.985) continue
       const { h, s: sat } = hueSat(r, g, b)
       if (isFoliageGreen(h, sat)) continue
-      let dbg = 999
-      for (const c of bgColors) {
-        const d = distTo(r, g, b, c)
-        if (d < dbg) dbg = d
-      }
-      const sameAsBgHue = sat > 0.22 && bgHues.some((bh) => hueDiff(h, bh) < 32) && lum > 0.15 && lum < 0.85
-      if (dbg < 32 || sameAsBgHue) continue
-      // 椭圆中心权重：只取画面中心区域的宠物，边角背景基本不参与
+      // 以画面中心为圆心的高斯权重：宠物脸和身体通常在中心，地板/墙面在四周权重很低
       const nd = Math.sqrt((x - center) ** 2 + (y - center) ** 2) / (size * 0.5)
-      const centerW = clamp(1.2 - 1.35 * nd, 0, 1)
+      const centerW = Math.exp(-((nd / 0.42) ** 2))
       if (centerW < 0.03) continue
-      const w = centerW * ramp(dbg, 26, 60)
-      weights[idx] = w
-      totalWeight += w
-    }
-  }
-
-  // 如果几乎整张图都和边框同色（例如白猫白底），改用纯中心权重兜底
-  if (totalWeight < size * size * 0.06) {
-    totalWeight = 0
-    for (let y = 0; y < size; y += 1) {
-      for (let x = 0; x < size; x += 1) {
-        const i = (y * size + x) * 4
-        if (data[i + 3] < 180) continue
-        const r = data[i]
-        const g = data[i + 1]
-        const b = data[i + 2]
-        const lum = luminance(r, g, b)
-        if (lum < 0.04 || lum > 0.985) continue
-        const { h, s: sat } = hueSat(r, g, b)
-        if (isFoliageGreen(h, sat)) continue
-        const nd = Math.sqrt((x - center) ** 2 + (y - center) ** 2) / (size * 0.5)
-        const w = clamp(1.2 - 1.35 * nd, 0.05, 1)
-        weights[y * size + x] = w
-        totalWeight += w
-      }
+      weights[idx] = centerW
+      totalWeight += centerW
     }
   }
 
