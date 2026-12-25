@@ -1,0 +1,27 @@
+name: Import snapshot
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    if: ${{ !contains(github.event.head_commit.message, 'import PetPal source') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and unpack snapshot
+        run: |
+          curl -fsSL -o /tmp/snapshot.zip "https://aka.doubaocdn.com/s/6py0R94S1d"
+          unzip -oq /tmp/snapshot.zip -d .
+          rm -rf .github
+      - name: Commit files
+        run: |
+          git config user.name "nowone-sys"
+          git config user.email "333252206+nowone-sys@users.noreply.github.com"
+          git add -A
+          git commit -m "fix: 照片取色去掉墨绿杂色，斑纹色取同色系并柔化白猫纹理"
+          git push
